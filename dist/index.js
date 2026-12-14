@@ -31106,17 +31106,20 @@ const unescape = (s, { windowsPathsNoEscape = false, magicalBraces = true, } = {
     if (windowsPathsNoEscape && s.startsWith('@(!)')) {
         return ('!' + unescape(s.slice(4), { windowsPathsNoEscape, magicalBraces }));
     }
+    // Skip backslash escapes while finding bracket escapes, without
+    // consuming the character before a bracket (which may close the
+    // previous escape).
     if (magicalBraces) {
         return windowsPathsNoEscape ?
             s.replace(/\[([^/\\])\]/g, '$1')
             : s
-                .replace(/((?!\\).|^)\[([^/\\])\]/g, '$1$2')
+                .replace(/\\.|\[([^/\\])\]/g, (match, value) => value ?? match)
                 .replace(/\\([^/])/g, '$1');
     }
     return windowsPathsNoEscape ?
         s.replace(/\[([^/\\{}])\]/g, '$1')
         : s
-            .replace(/((?!\\).|^)\[([^/\\{}])\]/g, '$1$2')
+            .replace(/\\.|\[([^/\\{}])\]/g, (match, value) => value ?? match)
             .replace(/\\([^/{}])/g, '$1');
 };
 
@@ -31183,6 +31186,9 @@ const booleanWeights = new Map(Object.keys({
     preserveMultipleSlashes: 0,
     windowsNoMagicRoot: 0,
 }).map((k, i) => [k, 24 * 3 ** i]));
+// JSON.stringify() only reads own keys, so the key is made from the
+// copy that Minimatch gets, which has the inherited keys as its own.
+const jsonKey = (o) => JSON.stringify(copyOptions(o));
 // The cache key for a set of options. It is a number, unless an
 // option is set to a value that the number can not show, such as
 // normalize or an uncommon platform. Then it is a JSON string.
@@ -31218,7 +31224,7 @@ const optionsKey = (o) => {
                 else if (p === 'linux')
                     n += 9;
                 else
-                    return JSON.stringify(o);
+                    return jsonKey(o);
                 break;
             }
             case 'optimizationLevel':
@@ -31233,17 +31239,17 @@ const optionsKey = (o) => {
                 break;
             case 'braceExpandMax':
                 if (v !== undefined && v !== DEFAULT_BRACE_EXPAND_MAX) {
-                    return JSON.stringify(o);
+                    return jsonKey(o);
                 }
                 break;
             case 'maxGlobstarRecursion':
                 if (v !== undefined && v !== DEFAULT_GLOB_STAR_RECURSION_MAX) {
-                    return JSON.stringify(o);
+                    return jsonKey(o);
                 }
                 break;
             case 'normalize':
                 if (v !== undefined)
-                    return JSON.stringify(o);
+                    return jsonKey(o);
                 break;
             default:
                 // unknown keys have no weight
@@ -32619,7 +32625,7 @@ class Minimatch {
         // now we know that there's one or more body sections, which can
         // be matched anywhere from the 0 index (because the head was pruned)
         // through to the length-fileTailMatch index.
-        return !!this.#matchGlobStarBodySections(file, segments, file.length - fileTailMatch, fileIndex, 0, partial, 0, !!fileTailMatch, new Set());
+        return !!this.#matchGlobStarBodySections(file, segments, file.length - fileTailMatch, fileIndex, 0, partial, 0, !!fileTailMatch, new Array(segments.length).fill(-1));
     }
     // Split the pattern into head, tail, and middle of ** delimited
     // parts. The tail has to be at the end, and the others just have to
@@ -32672,10 +32678,13 @@ class Minimatch {
     bodySegments, 
     // the end of the file portions that the body can match
     fileLength, fileIndex, bodyIndex, partial, globStarDepth, sawTail, 
-    // the places that a walk has already tried, as
-    // bodyIndex * (file.length + 1) + fileIndex. A walk from a place
-    // does the same no matter how it got there, and it only comes back
-    // if it found no match, so a walk that gets to one stops.
+    // for each body segment, the last file index that a walk has
+    // already tried it at, or -1. A walk from a place does the same no
+    // matter how it got there, and it only comes back if it found no
+    // match, so a walk that gets to one stops. The walks of a segment
+    // only go forward: each walk of the one before it tries it at
+    // later places, and starts after the places that walk tried. So
+    // the places it was tried at are the ones up to this index.
     tried) {
         // take the first body segment, and walk from fileIndex to its "after"
         // value at the end
@@ -32714,10 +32723,9 @@ class Minimatch {
         // with partial, the path can end before the body does
         const after = partial ? fileLength : fileLength - need;
         while (fileIndex <= after) {
-            const key = bodyIndex * (file.length + 1) + fileIndex;
-            if (tried.has(key))
+            if (fileIndex <= tried[bodyIndex])
                 return false;
-            tried.add(key);
+            tried[bodyIndex] = fileIndex;
             const m = this.#matchOne(file, body, partial, fileIndex, 0, fileIndex + body.length);
             // if limit exceeded, no match. intentional false negative,
             // acceptable break in correctness for security.
